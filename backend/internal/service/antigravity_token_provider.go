@@ -230,10 +230,9 @@ func (p *AntigravityTokenProvider) markBackfillAttempted(accountID int64) {
 	p.backfillCooldown.Store(accountID, time.Now())
 }
 
+// AntigravityTokenCacheKey 按账号缓存 access_token。
+// 不能按 project_id：多个 Google 账号可能共享同一个 project_id（例如 aicode-consumers），
+// 共用一个缓存键会让所有账号都用最后写入的那个账号的 token 请求上游。
 func AntigravityTokenCacheKey(account *Account) string {
-	projectID := strings.TrimSpace(account.GetCredential("project_id"))
-	if projectID != "" {
-		return "ag:" + projectID
-	}
 	return "ag:account:" + strconv.FormatInt(account.ID, 10)
 }

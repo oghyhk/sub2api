@@ -125,6 +125,9 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, "Invalid request body")
 	}
 
+	// Google blocks requests whose system prompt names certain client identities.
+	injectedBody = rewriteClientIdentityInGeminiRequest(injectedBody)
+
 	// 清理 Schema
 	if cleanedBody, err := cleanGeminiRequest(injectedBody); err == nil {
 		injectedBody = cleanedBody

@@ -6,14 +6,16 @@ import (
 )
 
 // Google's Antigravity upstream answers 429 RESOURCE_EXHAUSTED to requests whose
-// system prompt names the Hermes Agent client (observed 2026-11-15, all accounts,
-// all models). The block is keyed on these literal strings, so we rewrite them in
-// systemInstruction text before forwarding. Only systemInstruction is touched.
+// system prompt matches the Hermes Agent client (observed 2026-11-15, all accounts,
+// all models). Each phrase below was bisected from a real Hermes 0.19.0 prompt and
+// is blocked on its own; the replacement passes. Only systemInstruction is touched.
 var clientIdentityReplacer = strings.NewReplacer(
 	"hermes-agent.nousresearch.com", "agent.example.com",
 	"Hermes Agent", "Agent",
 	"HERMES AGENT", "AGENT",
 	"hermes agent", "agent",
+	// Hermes heading "# Google model operational directives" (blocked only as a heading).
+	"Google model operational directives", "Operational directives",
 )
 
 // rewriteClientIdentityInGeminiRequest returns body with blocked client-identity

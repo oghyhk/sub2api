@@ -22,6 +22,14 @@ func TestRewriteClientIdentityInGeminiRequest(t *testing.T) {
 	}
 }
 
+func TestRewriteClientIdentityGoogleDirectivesHeading(t *testing.T) {
+	in := []byte(`{"systemInstruction":{"parts":[{"text":"intro"},{"text":"# Google model operational directives\nFollow these rules"}]}}`)
+	out := string(rewriteClientIdentityInGeminiRequest(in))
+	if strings.Contains(out, "Google model operational directives") || !strings.Contains(out, `# Operational directives\nFollow`) {
+		t.Fatalf("heading not rewritten: %s", out)
+	}
+}
+
 func TestRewriteClientIdentityNoOp(t *testing.T) {
 	for _, in := range []string{`not json`, `{"contents":[]}`, `{"systemInstruction":{"parts":[{"text":"plain"}]}}`} {
 		if got := string(rewriteClientIdentityInGeminiRequest([]byte(in))); got != in {

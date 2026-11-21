@@ -120,13 +120,13 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 	}
 
 	// Antigravity 上游要求必须包含身份提示词，注入到请求中
-	injectedBody, err := injectIdentityPatchToGeminiRequest(body)
+	// Google blocks third-party agent prompts in systemInstruction (see
+	// antigravity_client_identity.go), so the client's system prompt moves into the
+	// first user turn before the gateway adds its own identity patch.
+	injectedBody, err := injectIdentityPatchToGeminiRequest(moveClientSystemInstructionToContents(body))
 	if err != nil {
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, "Invalid request body")
 	}
-
-	// Google blocks requests whose system prompt names certain client identities.
-	injectedBody = rewriteClientIdentityInGeminiRequest(injectedBody)
 
 	// 清理 Schema
 	if cleanedBody, err := cleanGeminiRequest(injectedBody); err == nil {

@@ -113,6 +113,10 @@ var DefaultAntigravityModelMapping = map[string]string{
 	// Gemini 3 preview 映射
 	"gemini-3-flash-preview": "gemini-3-flash",
 	"gemini-3-pro-preview":   "gemini-3-pro-high",
+	// Gemini 4 Hydrogen: the pooled accounts only expose the restricted
+	// "sonar" SKU (low thinking, 64K output). Remap here when full Hydrogen arrives.
+	"gemini-4-hydrogen":       "gemini-4-hydrogen-sonar",
+	"gemini-4-hydrogen-sonar": "gemini-4-hydrogen-sonar",
 	// Gemini 3.8 白名单
 	"gemini-3.8-flash":        "gemini-3.8-flash-high",
 	"gemini-3.8-flash-high":   "gemini-3.8-flash-high",

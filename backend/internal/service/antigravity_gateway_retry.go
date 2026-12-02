@@ -90,6 +90,24 @@ type smartRetryResult struct {
 // handleSmartRetry 处理 OAuth 账号的智能重试逻辑
 // 将 429/503 限流处理逻辑抽取为独立函数，减少 antigravityRetryLoop 的复杂度
 func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParams, resp *http.Response, respBody []byte, baseURL string, urlIdx int, availableURLs []string) *smartRetryResult {
+	if err := p.ctx.Err(); err != nil {
+		return &smartRetryResult{action: smartRetryActionBreakWithResp, err: err}
+	}
+	if p.account.Platform == PlatformAntigravity && isAntigravityModelCapacityResponse(resp.StatusCode, respBody) {
+		// Shared provider capacity cannot be repaired by waiting here or changing accounts.
+		if p.requestedModel != "" {
+			modelCapacityExhaustedMu.Lock()
+			now := time.Now()
+			for model, until := range modelCapacityExhaustedUntil {
+				if !now.Before(until) {
+					delete(modelCapacityExhaustedUntil, model)
+				}
+			}
+			modelCapacityExhaustedUntil[p.requestedModel] = now.Add(antigravityModelCapacityCooldown)
+			modelCapacityExhaustedMu.Unlock()
+		}
+		return &smartRetryResult{action: smartRetryActionBreakWithResp, err: newAntigravityModelCapacityError(resp.Header, respBody)}
+	}
 	// "Resource has been exhausted" 是 URL 级别限流，切换 URL（仅 429）
 	if resp.StatusCode == http.StatusTooManyRequests && isURLLevelRateLimit(respBody) && urlIdx < len(availableURLs)-1 {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s URL fallback (429): %s -> %s", p.prefix, baseURL, availableURLs[urlIdx+1])
@@ -102,7 +120,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 	}
 
 	// 判断是否触发智能重试
-	shouldSmartRetry, shouldRateLimitModel, waitDuration, modelName, isModelCapacityExhausted := shouldTriggerAntigravitySmartRetry(p.account, respBody)
+	shouldSmartRetry, shouldRateLimitModel, waitDuration, modelName, _ := shouldTriggerAntigravitySmartRetry(p.account, respBody)
 
 	// AI Credits 超量请求：
 	// 仅在上游明确返回免费配额耗尽时才允许切换到 credits。
@@ -158,31 +176,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		var lastRetryResp *http.Response
 		var lastRetryBody []byte
 
-		// MODEL_CAPACITY_EXHAUSTED 使用独立的重试参数（60 次，固定 1s 间隔）
 		maxAttempts := antigravitySmartRetryMaxAttempts
-		if isModelCapacityExhausted {
-			maxAttempts = antigravityModelCapacityRetryMaxAttempts
-			waitDuration = antigravityModelCapacityRetryWait
-
-			// 全局去重：如果其他 goroutine 已在重试同一模型且尚在 cooldown 中，直接返回 503
-			if modelName != "" {
-				modelCapacityExhaustedMu.RLock()
-				cooldownUntil, exists := modelCapacityExhaustedUntil[modelName]
-				modelCapacityExhaustedMu.RUnlock()
-				if exists && time.Now().Before(cooldownUntil) {
-					log.Printf("%s status=%d model_capacity_exhausted_dedup model=%s account=%d cooldown_until=%v (skip retry)",
-						p.prefix, resp.StatusCode, modelName, p.account.ID, cooldownUntil.Format("15:04:05"))
-					return &smartRetryResult{
-						action: smartRetryActionBreakWithResp,
-						resp: &http.Response{
-							StatusCode: resp.StatusCode,
-							Header:     resp.Header.Clone(),
-							Body:       io.NopCloser(bytes.NewReader(respBody)),
-						},
-					}
-				}
-			}
-		}
 
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			log.Printf("%s status=%d oauth_smart_retry attempt=%d/%d delay=%v model=%s account=%d",
@@ -215,12 +209,6 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 			retryResp, retryErr := p.httpUpstream.Do(retryReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 			if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
 				log.Printf("%s status=%d smart_retry_success attempt=%d/%d", p.prefix, retryResp.StatusCode, attempt, maxAttempts)
-				// 重试成功，清除 MODEL_CAPACITY_EXHAUSTED cooldown
-				if isModelCapacityExhausted && modelName != "" {
-					modelCapacityExhaustedMu.Lock()
-					delete(modelCapacityExhaustedUntil, modelName)
-					modelCapacityExhaustedMu.Unlock()
-				}
 				return &smartRetryResult{action: smartRetryActionBreakWithResp, resp: retryResp}
 			}
 
@@ -240,8 +228,12 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				_ = retryResp.Body.Close()
 			}
 
-			// 解析新的重试信息，用于下次重试的等待时间（MODEL_CAPACITY_EXHAUSTED 使用固定循环，跳过）
-			if !isModelCapacityExhausted && attempt < maxAttempts && lastRetryBody != nil {
+			if isAntigravityModelCapacityResponse(retryResp.StatusCode, lastRetryBody) {
+				return s.handleSmartRetry(p, retryResp, lastRetryBody, baseURL, urlIdx, availableURLs)
+			}
+
+			// Update the account retry delay from the latest response.
+			if attempt < maxAttempts && lastRetryBody != nil {
 				newShouldRetry, _, newWaitDuration, _, _ := shouldTriggerAntigravitySmartRetry(p.account, lastRetryBody)
 				if newShouldRetry && newWaitDuration > 0 {
 					waitDuration = newWaitDuration
@@ -257,27 +249,6 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		retryBody := lastRetryBody
 		if retryBody == nil {
 			retryBody = respBody
-		}
-
-		// MODEL_CAPACITY_EXHAUSTED：模型容量不足，切换账号无意义
-		// 直接返回上游错误响应，不设置模型限流，不切换账号
-		if isModelCapacityExhausted {
-			// 设置 cooldown，让后续请求快速失败，避免重复重试
-			if modelName != "" {
-				modelCapacityExhaustedMu.Lock()
-				modelCapacityExhaustedUntil[modelName] = time.Now().Add(antigravityModelCapacityCooldown)
-				modelCapacityExhaustedMu.Unlock()
-			}
-			log.Printf("%s status=%d smart_retry_exhausted_model_capacity attempts=%d model=%s account=%d body=%s (model capacity exhausted, not switching account)",
-				p.prefix, resp.StatusCode, maxAttempts, modelName, p.account.ID, truncateForLog(retryBody, 200))
-			return &smartRetryResult{
-				action: smartRetryActionBreakWithResp,
-				resp: &http.Response{
-					StatusCode: resp.StatusCode,
-					Header:     resp.Header.Clone(),
-					Body:       io.NopCloser(bytes.NewReader(retryBody)),
-				},
-			}
 		}
 
 		// 单账号 503 退避重试模式：智能重试耗尽后不设限流、不切换账号，
@@ -413,6 +384,10 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 		lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 		_ = retryResp.Body.Close()
 
+		if isAntigravityModelCapacityResponse(retryResp.StatusCode, lastRetryBody) {
+			return s.handleSmartRetry(p, retryResp, lastRetryBody, baseURL, 0, []string{baseURL})
+		}
+
 		// 解析新的重试信息，更新下次等待时间
 		if attempt < antigravitySingleAccountSmartRetryMaxAttempts && lastRetryBody != nil {
 			_, _, newWaitDuration, _, _ := shouldTriggerAntigravitySmartRetry(p.account, lastRetryBody)
@@ -449,6 +424,19 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 
 // antigravityRetryLoop 执行带 URL fallback 的重试循环
 func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopParams) (*antigravityRetryLoopResult, error) {
+	if err := p.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.account.Platform == PlatformAntigravity && p.requestedModel != "" {
+		modelCapacityExhaustedMu.RLock()
+		until := modelCapacityExhaustedUntil[p.requestedModel]
+		modelCapacityExhaustedMu.RUnlock()
+		if remaining := time.Until(until); remaining > 0 {
+			headers := make(http.Header)
+			headers.Set("Retry-After", strconv.Itoa(int((remaining+time.Second-1)/time.Second)))
+			return nil, newAntigravityModelCapacityError(headers, []byte(`{"error":{"code":503,"status":"UNAVAILABLE","message":"Upstream model capacity exhausted, please retry later"}}`))
+		}
+	}
 	// 预检查：模型限流 + overages 启用 + 积分未耗尽 → 直接注入 AI Credits
 	overagesInjected := false
 	if p.requestedModel != "" && p.account.Platform == PlatformAntigravity &&
@@ -569,6 +557,12 @@ urlFallbackLoop:
 						Header:     resp.Header.Clone(),
 						Body:       io.NopCloser(bytes.NewReader(respBody)),
 					}, nil)
+				}
+
+				// Provider-wide capacity bypasses account-local error policies.
+				if p.account.Platform == PlatformAntigravity && isAntigravityModelCapacityResponse(resp.StatusCode, respBody) {
+					capacity := s.handleSmartRetry(p, resp, respBody, baseURL, urlIdx, availableURLs)
+					return nil, capacity.err
 				}
 
 				// ★ 统一入口：自定义错误码 + 临时不可调度
@@ -1026,7 +1020,7 @@ func parseAntigravitySmartRetryInfo(body []byte) *antigravitySmartRetryInfo {
 
 // shouldTriggerAntigravitySmartRetry 判断是否应该触发智能重试
 // 返回：
-//   - shouldRetry: 是否应该智能重试（retryDelay < antigravityRateLimitThreshold，或 MODEL_CAPACITY_EXHAUSTED）
+//   - shouldRetry: 是否应该智能重试（仅账号级短延迟；模型容量不足直接失败）
 //   - shouldRateLimitModel: 是否应该限流模型并切换账号（仅 RATE_LIMIT_EXCEEDED 且 retryDelay >= 阈值）
 //   - waitDuration: 等待时间
 //   - modelName: 限流的模型名称
@@ -1042,9 +1036,9 @@ func shouldTriggerAntigravitySmartRetry(account *Account, respBody []byte) (shou
 	}
 
 	// MODEL_CAPACITY_EXHAUSTED（模型容量不足）：所有账号共享同一模型容量池
-	// 切换账号无意义，使用固定 1s 间隔重试
+	// 切换账号无意义，不在请求内重试
 	if info.IsModelCapacityExhausted {
-		return true, false, antigravityModelCapacityRetryWait, info.ModelName, true
+		return false, false, 0, info.ModelName, true
 	}
 
 	// RATE_LIMIT_EXCEEDED（账号级限流）：

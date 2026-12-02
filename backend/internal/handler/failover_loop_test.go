@@ -941,3 +941,48 @@ func TestFailoverClientGone(t *testing.T) {
 		require.False(t, failoverClientGone(nil))
 	})
 }
+
+func TestCapacityStopDoesNotRetryOrPenalizeAccounts(t *testing.T) {
+	fs := NewFailoverState(5, true)
+	unscheduler := &mockTempUnscheduler{}
+	err := &service.UpstreamFailoverError{StatusCode: 503, Scope: service.GatewayFailureScopeProvider, Reason: service.GatewayFailureReasonModelCapacityExhausted, NextAccountAction: service.NextAccountStop}
+	require.Equal(t, FailoverExhausted, fs.HandleFailoverError(context.Background(), unscheduler, 2, service.PlatformAntigravity, 3, err))
+	require.Zero(t, fs.SwitchCount)
+	require.Empty(t, fs.FailedAccountIDs)
+	require.Empty(t, fs.SameAccountRetryCount)
+	require.False(t, fs.ForceCacheBilling)
+	require.Empty(t, unscheduler.calls)
+	require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, FailoverCanceled, fs.HandleSelectionExhausted(ctx))
+	require.Equal(t, FailoverCanceled, fs.HandleFailoverError(ctx, unscheduler, 2, service.PlatformAntigravity, 3, err))
+}
+
+func TestCapacityProtocolRenderersPreserve503AndRetryHint(t *testing.T) {
+	for _, protocol := range []string{"native", "anthropic", "chat"} {
+		t.Run(protocol, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			err := &service.UpstreamFailoverError{StatusCode: 503, Reason: service.GatewayFailureReasonModelCapacityExhausted, NextAccountAction: service.NextAccountStop, ClientStatusCode: 503, ClientMessage: "Upstream model capacity exhausted, please retry later", ResponseHeaders: http.Header{"Retry-After": []string{"17"}}}
+			h := &GatewayHandler{}
+			switch protocol {
+			case "native":
+				h.handleGeminiFailoverExhausted(c, err)
+			case "anthropic":
+				h.handleFailoverExhausted(c, err, service.PlatformAnthropic, false)
+			case "chat":
+				h.handleCCFailoverExhausted(c, err, false)
+			}
+			require.Equal(t, 503, w.Code)
+			require.Equal(t, "17", w.Header().Get("Retry-After"))
+			require.Contains(t, w.Body.String(), "model capacity exhausted")
+			require.NotContains(t, w.Body.String(), "All available accounts exhausted")
+			if protocol == "native" {
+				require.Contains(t, w.Body.String(), `"status":"UNAVAILABLE"`)
+			}
+		})
+	}
+}

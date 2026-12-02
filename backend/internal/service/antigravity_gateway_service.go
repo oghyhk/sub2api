@@ -37,12 +37,6 @@ const (
 	antigravitySmartRetryMaxAttempts    = 1                // 智能重试最大次数（仅重试 1 次，防止重复限流/长期等待）
 	antigravityDefaultRateLimitDuration = 30 * time.Second // 默认限流时间（无 retryDelay 时使用）
 
-	// MODEL_CAPACITY_EXHAUSTED 专用重试参数
-	// 模型容量不足时，所有账号共享同一容量池，切换账号无意义
-	// 使用固定 1s 间隔重试，最多重试 60 次
-	antigravityModelCapacityRetryMaxAttempts = 60
-	antigravityModelCapacityRetryWait        = 1 * time.Second
-
 	// Google RPC 状态和类型常量
 	googleRPCStatusResourceExhausted      = "RESOURCE_EXHAUSTED"
 	googleRPCStatusUnavailable            = "UNAVAILABLE"
@@ -74,7 +68,7 @@ var antigravityPassthroughErrorMessages = []string{
 	"prompt is too long",
 }
 
-// MODEL_CAPACITY_EXHAUSTED 全局去重：避免多个并发请求同时对同一模型进行容量耗尽重试
+// MODEL_CAPACITY_EXHAUSTED cooldown: future requests for the model fail fast.
 var (
 	modelCapacityExhaustedMu    sync.RWMutex
 	modelCapacityExhaustedUntil = make(map[string]time.Time) // modelName -> cooldown until
@@ -109,6 +103,58 @@ func IsAntigravityAccountSwitchError(err error) (*AntigravityAccountSwitchError,
 		return switchErr, true
 	}
 	return nil, false
+}
+
+// GatewayFailureReasonModelCapacityExhausted is terminal for this logical request.
+const GatewayFailureReasonModelCapacityExhausted GatewayFailureReason = "model_capacity_exhausted"
+
+func antigravityModelCapacityError(err error) (*UpstreamFailoverError, bool) {
+	var upstreamErr *UpstreamFailoverError
+	if errors.As(err, &upstreamErr) && upstreamErr.Reason == GatewayFailureReasonModelCapacityExhausted {
+		return upstreamErr, true
+	}
+	return nil, false
+}
+
+// Only explicit provider-wide capacity errors bypass the account retry policy.
+func isAntigravityModelCapacityResponse(statusCode int, body []byte) bool {
+	if statusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Status  string `json:"status"`
+			Details []struct {
+				Type   string `json:"@type"`
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.Error.Status != googleRPCStatusUnavailable {
+		return false
+	}
+	for _, detail := range payload.Error.Details {
+		if detail.Type == googleRPCTypeErrorInfo && detail.Reason == googleRPCReasonModelCapacityExhausted {
+			return true
+		}
+	}
+	return false
+}
+
+func newAntigravityModelCapacityError(headers http.Header, body []byte) *UpstreamFailoverError {
+	clonedHeaders := headers.Clone()
+	if clonedHeaders == nil {
+		clonedHeaders = make(http.Header)
+	}
+	if strings.TrimSpace(clonedHeaders.Get("Retry-After")) == "" {
+		clonedHeaders.Set("Retry-After", fmt.Sprint(int(antigravityModelCapacityCooldown/time.Second)))
+	}
+	return &UpstreamFailoverError{
+		StatusCode: http.StatusServiceUnavailable, ResponseBody: append([]byte(nil), body...), ResponseHeaders: clonedHeaders,
+		Stage: GatewayFailureStageInference, Scope: GatewayFailureScopeProvider,
+		Reason: GatewayFailureReasonModelCapacityExhausted, NextAccountAction: NextAccountStop,
+		ClientStatusCode: http.StatusServiceUnavailable, ClientMessage: "Upstream model capacity exhausted, please retry later",
+	}
 }
 
 // PromptTooLongError 表示上游明确返回 prompt too long

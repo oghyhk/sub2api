@@ -655,10 +655,10 @@ func TestShouldTriggerAntigravitySmartRetry(t *testing.T) {
 					]
 				}
 			}`,
-			expectedShouldRetry:              true,
+			expectedShouldRetry:              false,
 			expectedShouldRateLimit:          false,
 			expectedIsModelCapacityExhausted: true,
-			minWait:                          1 * time.Second,
+			minWait:                          0,
 			modelName:                        "gemini-3-pro-high",
 		},
 		{
@@ -674,10 +674,10 @@ func TestShouldTriggerAntigravitySmartRetry(t *testing.T) {
 					"message": "No capacity available for model gemini-2.5-flash on the server"
 				}
 			}`,
-			expectedShouldRetry:              true,
+			expectedShouldRetry:              false,
 			expectedShouldRateLimit:          false,
 			expectedIsModelCapacityExhausted: true,
-			minWait:                          1 * time.Second,
+			minWait:                          0,
 			modelName:                        "gemini-2.5-flash",
 		},
 		{

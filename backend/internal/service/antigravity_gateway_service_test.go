@@ -1794,3 +1794,126 @@ func generateLargeUnwrapJSON(minSize int) []byte {
 	b, _ := json.Marshal(outer)
 	return b
 }
+
+func TestAntigravityCapacityFailFastAcrossProtocols(t *testing.T) {
+	for _, protocol := range []string{"native", "anthropic", "chat"} {
+		for _, signatureRetry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/signature=%v", protocol, signatureRetry), func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				model := "gemini-2.5-flash"
+				modelCapacityExhaustedMu.Lock()
+				delete(modelCapacityExhaustedUntil, model)
+				modelCapacityExhaustedMu.Unlock()
+				t.Cleanup(func() {
+					modelCapacityExhaustedMu.Lock()
+					delete(modelCapacityExhaustedUntil, model)
+					modelCapacityExhaustedMu.Unlock()
+				})
+				capacityBody := []byte(`{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`)
+				upstream := &queuedHTTPUpstreamStub{}
+				if signatureRetry {
+					upstream.responses = append(upstream.responses, &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Invalid thought_signature"}}`))})
+				}
+				upstream.responses = append(upstream.responses, &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": []string{"17"}}, Body: io.NopCloser(bytes.NewReader(capacityBody))})
+				cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+				repo := &stubAntigravityAccountRepo{}
+				svc := &AntigravityGatewayService{settingService: NewSettingService(&antigravitySettingRepoStub{}, cfg), tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream, accountRepo: repo}
+				account := &Account{ID: 901, Name: "capacity-test", Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1,
+					Credentials: map[string]any{"access_token": "test-token", "project_id": "test-project", "model_mapping": map[string]any{model: model}}}
+				run := func() (*ForwardResult, error, bool) {
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					body := []byte(`{"model":"gemini-2.5-flash","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":32},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"invalid"}]},{"role":"user","content":"test"}],"stream":true}`)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+					var result *ForwardResult
+					var err error
+					switch protocol {
+					case "native":
+						body = []byte(`{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`)
+						if signatureRetry {
+							body = []byte(`{"contents":[{"role":"user","parts":[{"text":"test"}]},{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"capacity-invalid-signature"}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":"test"}}}]}]}`)
+						}
+						result, err = svc.ForwardGemini(context.Background(), c, account, model, "streamGenerateContent", true, body, true)
+					case "anthropic":
+						result, err = svc.Forward(context.Background(), c, account, body, true)
+					case "chat":
+						body = []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"test"}],"stream":true}`)
+						if signatureRetry {
+							body = []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"test"},{"role":"assistant","tool_calls":[{"id":"call_capacity_lookup","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_capacity_lookup","content":"test"}],"stream":true}`)
+						}
+						compat := &GeminiMessagesCompatService{antigravityGatewayService: svc, cfg: cfg}
+						result, err = compat.ForwardAsChatCompletions(context.Background(), c, account, body, "capacity-session")
+					}
+					return result, err, c.Writer.Written()
+				}
+				result, err, written := run()
+				require.Nil(t, result)
+				require.False(t, written)
+				var capacityErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &capacityErr)
+				require.Equal(t, GatewayFailureReasonModelCapacityExhausted, capacityErr.Reason)
+				require.Equal(t, GatewayFailureScopeProvider, capacityErr.Scope)
+				require.Equal(t, 503, capacityErr.StatusCode)
+				require.Equal(t, "17", capacityErr.ResponseHeaders.Get("Retry-After"))
+				require.False(t, capacityErr.ShouldRetryNextAccount())
+				require.False(t, capacityErr.RetryableOnSameAccount)
+				require.False(t, capacityErr.ForceCacheBilling)
+				expected := 1
+				if signatureRetry {
+					expected = 2
+				}
+				require.Equal(t, expected, upstream.callCount)
+				if signatureRetry && protocol != "anthropic" {
+					require.Contains(t, string(upstream.requestBodies[0]), `"functionCall"`)
+					require.Contains(t, string(upstream.requestBodies[0]), `"thoughtSignature"`)
+					require.Contains(t, string(upstream.requestBodies[1]), `"thoughtSignature":"skip_thought_signature_validator"`)
+				}
+				_, err, written = run()
+				require.ErrorAs(t, err, &capacityErr)
+				require.False(t, written)
+				require.Equal(t, expected, upstream.callCount, "cooldown must not contact upstream")
+				require.Empty(t, repo.modelRateLimitCalls)
+				require.Empty(t, repo.rateCalls)
+				require.Empty(t, repo.extraUpdateCalls)
+				require.Equal(t, GatewayFailureReasonModelCapacityExhausted, capacityErr.Reason)
+				require.False(t, capacityErr.ShouldRetryNextAccount())
+			})
+		}
+	}
+}
+
+func TestAntigravityCapacityClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		capacity   bool
+	}{
+		{"explicit", `{"error":{"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, 503, true},
+		{"generic503", `{"error":{"status":"UNAVAILABLE","message":"temporarily unavailable"}}`, 503, false},
+		{"account503", `{"error":{"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`, 503, false},
+		{"quota429", `{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`, 429, false},
+		{"wrongType", `{"error":{"status":"UNAVAILABLE","details":[{"@type":"other","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, 503, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.capacity, isAntigravityModelCapacityResponse(tc.status, []byte(tc.body)))
+		})
+	}
+	require.Equal(t, "10", newAntigravityModelCapacityError(nil, nil).ResponseHeaders.Get("Retry-After"))
+}
+
+func TestAntigravityCapacityCooldownCancellation(t *testing.T) {
+	model := "capacity-cancel-test"
+	modelCapacityExhaustedMu.Lock()
+	modelCapacityExhaustedUntil[model] = time.Now().Add(time.Minute)
+	modelCapacityExhaustedMu.Unlock()
+	t.Cleanup(func() {
+		modelCapacityExhaustedMu.Lock()
+		delete(modelCapacityExhaustedUntil, model)
+		modelCapacityExhaustedMu.Unlock()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result, err := (&AntigravityGatewayService{}).antigravityRetryLoop(antigravityRetryLoopParams{ctx: ctx, account: &Account{Platform: PlatformAntigravity}, requestedModel: model})
+	require.Nil(t, result)
+	require.ErrorIs(t, err, context.Canceled)
+}

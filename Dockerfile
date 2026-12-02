@@ -58,12 +58,21 @@ ARG COMMIT=docker
 ARG DATE
 ARG GOPROXY
 ARG GOSUMDB
+# Keep source builds within the shared production host's memory budget.
+ARG GOFLAGS=-p=1
+ARG GOMEMLIMIT=1400MiB
+ARG GOGC=40
+ARG GOMAXPROCS=1
 # Populated by buildx from the --platform target (e.g. linux/amd64).
 ARG TARGETOS
 ARG TARGETARCH
 
 ENV GOPROXY=${GOPROXY}
 ENV GOSUMDB=${GOSUMDB}
+ENV GOFLAGS=${GOFLAGS}
+ENV GOMEMLIMIT=${GOMEMLIMIT}
+ENV GOGC=${GOGC}
+ENV GOMAXPROCS=${GOMAXPROCS}
 
 # Install build dependencies
 RUN apk add --no-cache git ca-certificates tzdata

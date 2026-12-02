@@ -598,6 +598,16 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 
+	if failoverErr.Reason == service.GatewayFailureReasonModelCapacityExhausted {
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, failoverErr.ClientMessage, "")
+		if retryAfter := failoverErr.ResponseHeaders.Get("Retry-After"); retryAfter != "" {
+			c.Header("Retry-After", retryAfter)
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
+			"code": http.StatusServiceUnavailable, "message": failoverErr.ClientMessage, "status": "UNAVAILABLE",
+		}})
+		return
+	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 

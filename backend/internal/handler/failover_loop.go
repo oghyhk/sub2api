@@ -153,6 +153,7 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 	}
 
 	if s.LastFailoverErr != nil &&
+		s.LastFailoverErr.ShouldRetryNextAccount() &&
 		s.LastFailoverErr.StatusCode == http.StatusServiceUnavailable &&
 		s.SwitchCount <= s.MaxSwitches {
 

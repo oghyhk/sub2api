@@ -67,7 +67,7 @@ func TestSingleAccountRetryConstants(t *testing.T) {
 // TestHandleSmartRetry_503_LongDelay_SingleAccountRetry_RetryInPlace
 // 核心场景：503 + retryDelay >= 7s + SingleAccountRetry 标记
 // → 不设模型限流、不切换账号，改为原地重试
-func TestHandleSmartRetry_503_LongDelay_SingleAccountRetry_RetryInPlace(t *testing.T) {
+func TestHandleSmartRetry_503_Capacity_SingleAccountRetry_FailFast(t *testing.T) {
 	// 原地重试成功
 	successResp := &http.Response{
 		StatusCode: http.StatusOK,
@@ -127,18 +127,14 @@ func TestHandleSmartRetry_503_LongDelay_SingleAccountRetry_RetryInPlace(t *testi
 
 	require.NotNil(t, result)
 	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	// 关键断言：返回 resp（原地重试成功），而非 switchError（切换账号）
-	require.NotNil(t, result.resp, "should return successful response from in-place retry")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should NOT return switchError in single account mode")
-	require.Nil(t, result.err)
-
-	// 验证未设模型限流（单账号模式不应设限流）
-	require.Len(t, repo.modelRateLimitCalls, 0,
-		"should NOT set model rate limit in single account retry mode")
-
-	// 验证确实调用了 upstream（原地重试）
-	require.GreaterOrEqual(t, len(upstream.calls), 1, "should have made at least one retry call")
+	require.Nil(t, result.resp)
+	var capacityErr *UpstreamFailoverError
+	require.ErrorAs(t, result.err, &capacityErr)
+	require.Equal(t, GatewayFailureReasonModelCapacityExhausted, capacityErr.Reason)
+	require.False(t, capacityErr.ShouldRetryNextAccount())
+	require.Nil(t, result.switchError)
+	require.Empty(t, repo.modelRateLimitCalls)
+	require.Empty(t, upstream.calls, "single-account mode must not retry provider capacity")
 }
 
 // TestHandleSmartRetry_503_LongDelay_NoSingleAccountRetry_StillSwitches
@@ -482,9 +478,9 @@ func TestHandleSingleAccountRetryInPlace_AllRetriesFail(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader(`{
 				"error": {
 					"code": 503,
-					"status": "UNAVAILABLE",
+					"status": "RESOURCE_EXHAUSTED",
 					"details": [
-						{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "MODEL_CAPACITY_EXHAUSTED"},
+						{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "RATE_LIMIT_EXCEEDED"},
 						{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "0.1s"}
 					]
 				}
@@ -782,9 +778,9 @@ func TestHandleSmartRetry_503_SingleAccount_RetryInPlace_ThenSuccess_E2E(t *test
 	fail503Body := `{
 		"error": {
 			"code": 503,
-			"status": "UNAVAILABLE",
+			"status": "RESOURCE_EXHAUSTED",
 			"details": [
-				{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "MODEL_CAPACITY_EXHAUSTED"},
+				{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "RATE_LIMIT_EXCEEDED"},
 				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "0.1s"}
 			]
 		}
@@ -846,12 +842,12 @@ func TestAntigravityRetryLoop_503_SingleAccount_InPlaceRetryUsed_E2E(t *testing.
 	initial503Body := []byte(`{
 		"error": {
 			"code": 503,
-			"status": "UNAVAILABLE",
+			"status": "RESOURCE_EXHAUSTED",
 			"details": [
-				{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "MODEL_CAPACITY_EXHAUSTED"},
+				{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "metadata": {"model": "gemini-3-pro"}, "reason": "RATE_LIMIT_EXCEEDED"},
 				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "10s"}
 			],
-			"message": "No capacity available"
+			"message": "Account temporarily rate limited"
 		}
 	}`)
 	initial503Resp := &http.Response{

@@ -330,61 +330,62 @@ func (s *GeminiMessagesCompatService) forwardAntigravityAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Antigravity gateway service is not configured")
 	}
 
-	recorder := httptest.NewRecorder()
-	captureBase, _ := gin.CreateTestContext(recorder)
-	captureCtx := c.Copy()
-	captureCtx.Writer = captureBase.Writer
-
-	antigravityResult, err := s.antigravityGatewayService.ForwardGemini(
-		ctx,
-		captureCtx,
-		account,
-		originalModel,
-		"streamGenerateContent",
-		clientStream,
-		geminiReq,
-		false,
-		WithForwardGeminiSession(0, sessionHash),
-	)
-	if err != nil {
-		return nil, err
+	forward := func(forwardCtx context.Context, captureCtx *gin.Context) (*ForwardResult, error) {
+		return s.antigravityGatewayService.ForwardGemini(
+			forwardCtx,
+			captureCtx,
+			account,
+			originalModel,
+			"streamGenerateContent",
+			clientStream,
+			geminiReq,
+			false,
+			WithForwardGeminiSession(0, sessionHash),
+		)
 	}
 
-	resp := &http.Response{
-		StatusCode: recorder.Code,
-		Header:     recorder.Header().Clone(),
-		Body:       io.NopCloser(bytes.NewReader(recorder.Body.Bytes())),
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	var usage *ClaudeUsage
+	var antigravityResult *ForwardResult
 	var firstTokenMs *int
 	if clientStream {
-		streamResult, streamErr := s.handleChatCompletionsStreamingResponseFromGemini(
-			c,
-			resp,
-			startTime,
-			originalModel,
-			false,
-			includeUsage,
-		)
-		if streamErr != nil {
-			return nil, streamErr
+		var err error
+		antigravityResult, err = bridgeStreamingResponse(ctx, c, forward, func(resp *http.Response) error {
+			if resp.StatusCode >= http.StatusBadRequest {
+				// ForwardGemini owns the error classification. Drain its captured
+				// error body without committing a successful chat stream.
+				_, drainErr := io.Copy(io.Discard, resp.Body)
+				return drainErr
+			}
+			streamResult, streamErr := s.handleChatCompletionsStreamingResponseFromGemini(
+				c, resp, startTime, originalModel, false, includeUsage, true,
+			)
+			if streamResult != nil {
+				firstTokenMs = streamResult.firstTokenMs
+			}
+			return streamErr
+		})
+		if err != nil {
+			return nil, err
 		}
-		usage = streamResult.usage
-		firstTokenMs = streamResult.firstTokenMs
 	} else {
-		var convertErr error
-		usage, convertErr = s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, false)
-		if convertErr != nil {
-			return nil, convertErr
+		// Unary conversion still needs the complete Gemini JSON response.
+		recorder := httptest.NewRecorder()
+		captureBase, _ := gin.CreateTestContext(recorder)
+		captureCtx := c.Copy()
+		captureCtx.Writer = captureBase.Writer
+		var err error
+		antigravityResult, err = forward(ctx, captureCtx)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if usage == nil && antigravityResult != nil {
-		usage = &antigravityResult.Usage
-	}
-	if usage == nil {
-		usage = &ClaudeUsage{}
+		resp := &http.Response{
+			StatusCode: recorder.Code,
+			Header:     recorder.Header().Clone(),
+			Body:       io.NopCloser(bytes.NewReader(recorder.Body.Bytes())),
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if _, err := s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, false); err != nil {
+			return nil, err
+		}
 	}
 	if antigravityResult == nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Antigravity returned no result")
@@ -394,16 +395,20 @@ func (s *GeminiMessagesCompatService) forwardAntigravityAsChatCompletions(
 	reasoningEffort := extractCCReasoningEffortFromBody(originalChatBody)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, originalChatBody, mappedModel)
 
-	return &ForwardResult{
-		RequestID:       antigravityResult.RequestID,
-		Usage:           *usage,
-		Model:           originalModel,
-		UpstreamModel:   mappedModel,
-		Stream:          clientStream,
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
-		ReasoningEffort: reasoningEffort,
-	}, nil
+	// ForwardGemini owns billing, including usage collected while draining after
+	// a disconnect. Never replace it with the converter's partial/zero usage.
+	result := *antigravityResult
+	result.Model = originalModel
+	if result.UpstreamModel == "" {
+		result.UpstreamModel = mappedModel
+	}
+	result.Stream = clientStream
+	result.Duration = time.Since(startTime)
+	if firstTokenMs != nil {
+		result.FirstTokenMs = firstTokenMs
+	}
+	result.ReasoningEffort = reasoningEffort
+	return &result, nil
 }
 
 func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestFunc(
@@ -615,16 +620,8 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	originalModel string,
 	isOAuth bool,
 	includeUsage bool,
+	requireCompletion ...bool,
 ) (*geminiStreamResult, error) {
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
-
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
@@ -665,19 +662,31 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		return false
 	}
 
-	messageID := "msg_" + randomHex(12)
-	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
-		Type: "message_start",
-		Message: &apicompat.AnthropicResponse{
-			ID:         messageID,
-			Type:       "message",
-			Role:       "assistant",
-			Model:      originalModel,
-			Content:    []apicompat.AnthropicContentBlock{},
-			StopReason: nil, // JSON null
-			Usage:      apicompat.AnthropicUsage{},
-		},
-	}) {
+	strictCompletion := len(requireCompletion) > 0 && requireCompletion[0]
+	started := false
+	startMessage := func() bool {
+		if started {
+			return false
+		}
+		started = true
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		c.Writer.WriteHeader(http.StatusOK)
+		return emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+			Type: "message_start",
+			Message: &apicompat.AnthropicResponse{
+				ID: "msg_" + randomHex(12), Type: "message", Role: "assistant",
+				Model: originalModel, Content: []apicompat.AnthropicContentBlock{},
+				StopReason: nil, Usage: apicompat.AnthropicUsage{},
+			},
+		})
+	}
+	if !strictCompletion && startMessage() {
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
 	}
 
@@ -728,6 +737,17 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
+						if strictCompletion && geminiResp["error"] != nil {
+							return nil, errors.New("upstream Gemini stream returned an error")
+						}
+						if feedback, ok := geminiResp["promptFeedback"].(map[string]any); ok {
+							if reason, _ := feedback["blockReason"].(string); reason != "" {
+								finishReason = "SAFETY"
+							}
+						}
+						if strictCompletion && startMessage() {
+							return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+						}
 						if firstChunk {
 							firstChunk = false
 							ms := int(time.Since(startTime).Milliseconds())
@@ -861,6 +881,9 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		}
 	}
 
+	if strictCompletion && finishReason == "" {
+		return nil, errors.New("upstream Gemini stream ended before a finish reason")
+	}
 	if closeOpenBlock() {
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
 	}

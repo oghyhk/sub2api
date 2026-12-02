@@ -5,6 +5,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 	"io"
@@ -335,9 +337,8 @@ func TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError(t *test
 	require.Len(t, upstream.calls, 1, "should have made one retry call (max attempts)")
 }
 
-// TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess 测试 503 MODEL_CAPACITY_EXHAUSTED 重试成功
-// MODEL_CAPACITY_EXHAUSTED 使用固定 1s 间隔重试，不切换账号
-func TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess(t *testing.T) {
+// Explicit provider capacity exhaustion fails fast without attempting another account.
+func TestHandleSmartRetry_503_ModelCapacityExhausted_FailFast(t *testing.T) {
 	repo := &stubAntigravityAccountRepo{}
 	account := &Account{
 		ID:       3,
@@ -394,14 +395,14 @@ func TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess(t *testing.T) 
 
 	require.NotNil(t, result)
 	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.err)
-	require.Nil(t, result.switchError, "MODEL_CAPACITY_EXHAUSTED should not return switchError")
-
-	// 不应设置模型限流
-	require.Empty(t, repo.modelRateLimitCalls, "MODEL_CAPACITY_EXHAUSTED should not set model rate limit")
-	require.Len(t, upstream.calls, 1, "should have made one retry call before success")
+	require.Nil(t, result.resp)
+	var capacityErr *UpstreamFailoverError
+	require.ErrorAs(t, result.err, &capacityErr)
+	require.Equal(t, GatewayFailureReasonModelCapacityExhausted, capacityErr.Reason)
+	require.False(t, capacityErr.ShouldRetryNextAccount())
+	require.Nil(t, result.switchError)
+	require.Empty(t, repo.modelRateLimitCalls)
+	require.Empty(t, upstream.calls, "capacity has a zero additional-attempt budget")
 }
 
 // TestHandleSmartRetry_503_ModelCapacityExhausted_ContextCancel 测试 MODEL_CAPACITY_EXHAUSTED 上下文取消
@@ -1401,4 +1402,39 @@ func TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagat
 	require.Len(t, cache.deleteCalls, 1, "should clear sticky session in handleSmartRetry")
 	require.Equal(t, int64(55), cache.deleteCalls[0].groupID)
 	require.Equal(t, "sticky-loop-test", cache.deleteCalls[0].sessionHash)
+}
+
+func TestHandleSmartRetry_QuotaNetworkErrorDoesNotPanic(t *testing.T) {
+	upstream := &mockSmartRetryUpstream{responses: []*http.Response{nil}, errors: []error{errors.New("network error")}}
+	body := []byte(`{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"model":"quota-network-test"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.1s"}]}}`)
+	account := &Account{ID: 902, Platform: PlatformAntigravity, Type: AccountTypeOAuth}
+	repo := &stubAntigravityAccountRepo{}
+	result := (&AntigravityGatewayService{}).handleSmartRetry(antigravityRetryLoopParams{ctx: context.Background(), account: account, httpUpstream: upstream, accountRepo: repo, action: "streamGenerateContent"}, &http.Response{StatusCode: 429, Header: make(http.Header)}, body, "https://ag-1.test", 0, []string{"https://ag-1.test"})
+	require.Nil(t, result.err)
+	require.NotNil(t, result.switchError)
+	require.Len(t, upstream.calls, 1)
+}
+
+func TestAntigravityCapacityBypassesAccountErrorPolicyAndSticky(t *testing.T) {
+	body := `{"error":{"status":"UNAVAILABLE","message":"overloaded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+	upstream := &epFixedUpstream{statusCode: 503, body: body}
+	repo := &epAccountRepo{}
+	cache := &stubSmartRetryCache{}
+	svc := &AntigravityGatewayService{rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil), cache: cache}
+	account := &Account{ID: 903, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"temp_unschedulable_enabled": true, "temp_unschedulable_rules": []any{map[string]any{"error_code": float64(503), "keywords": []any{"overloaded"}, "duration_minutes": float64(10)}},
+	}}
+	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{ctx: context.Background(), account: account, httpUpstream: upstream, action: "streamGenerateContent", sessionHash: "sticky-test", isStickySession: true,
+		handleError: func(context.Context, string, *Account, int, http.Header, []byte, string, int64, string, bool) *handleModelRateLimitResult {
+			t.Fatal("capacity must not invoke account error handler")
+			return nil
+		}})
+	require.Nil(t, result)
+	var capacityErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &capacityErr)
+	require.False(t, capacityErr.ShouldRetryNextAccount())
+	require.Equal(t, 1, upstream.calls)
+	require.Zero(t, repo.tempCalls)
+	require.Zero(t, repo.setErrCalls)
+	require.Empty(t, cache.deleteCalls)
 }

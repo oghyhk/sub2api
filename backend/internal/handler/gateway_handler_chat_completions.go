@@ -374,6 +374,11 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 	if lastErr != nil {
 		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
 	}
+	if lastErr != nil && lastErr.Reason == service.GatewayFailureReasonModelCapacityExhausted {
+		service.SetOpsUpstreamError(c, lastErr.StatusCode, lastErr.ClientMessage, "")
+		h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "server_error", lastErr.ClientMessage)
+		return
+	}
 	if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message := credentialFailoverClientResponse(lastErr)
 		h.chatCompletionsErrorResponse(c, status, "server_error", message)

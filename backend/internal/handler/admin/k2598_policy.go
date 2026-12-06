@@ -8,7 +8,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const k2598GPTGroupID int64 = 2
+const (
+	k2598GPTGroupID     int64 = 2
+	k2598GPTConcurrency       = 2
+)
 
 // Only explicit model mappings are evidence of entitlement. A token alone does
 // not tell us which GPT models its account can serve.
@@ -38,7 +41,7 @@ func applyK2598ImportCreate(input *service.CreateAccountInput) error {
 		return err
 	}
 	input.Credentials = credentials
-	input.Concurrency, input.Priority = 1, 1
+	input.Concurrency, input.Priority = k2598GPTConcurrency, 1
 	input.GroupIDs = []int64{k2598GPTGroupID}
 	return nil
 }
@@ -60,7 +63,7 @@ func applyK2598ImportUpdate(account *service.Account, input *service.UpdateAccou
 		return err
 	}
 	input.Credentials = credentials
-	concurrency, priority := 1, 1
+	concurrency, priority := k2598GPTConcurrency, 1
 	groups := []int64{k2598GPTGroupID}
 	input.Concurrency, input.Priority, input.GroupIDs = &concurrency, &priority, &groups
 	return nil

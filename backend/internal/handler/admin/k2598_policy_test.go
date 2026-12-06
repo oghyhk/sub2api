@@ -14,7 +14,7 @@ func TestK2598ImportDefaults(t *testing.T) {
 	if err := applyK2598ImportCreate(in); err != nil {
 		t.Fatal(err)
 	}
-	if in.Concurrency != 1 || in.Priority != 1 || !reflect.DeepEqual(in.GroupIDs, []int64{2}) || in.Credentials["refresh_token"] != "test" || !reflect.DeepEqual(in.Credentials["model_mapping"], map[string]any{"gpt-6.2-sol": "gpt-6.2-sol"}) {
+	if in.Concurrency != 2 || in.Priority != 1 || !reflect.DeepEqual(in.GroupIDs, []int64{2}) || in.Credentials["refresh_token"] != "test" || !reflect.DeepEqual(in.Credentials["model_mapping"], map[string]any{"gpt-6.2-sol": "gpt-6.2-sol"}) {
 		t.Fatal("incorrect import defaults")
 	}
 	if len(credentials["model_mapping"].(map[string]any)) != 3 {
@@ -24,6 +24,9 @@ func TestK2598ImportDefaults(t *testing.T) {
 	update := &service.UpdateAccountInput{Credentials: map[string]any{"refresh_token": "new"}}
 	if err := applyK2598ImportUpdate(account, update); err != nil || !reflect.DeepEqual(update.Credentials["model_mapping"], in.Credentials["model_mapping"]) || update.Credentials["refresh_token"] != "new" {
 		t.Fatal("reauthorization did not preserve the model mapping")
+	}
+	if update.Concurrency == nil || *update.Concurrency != 2 || update.Priority == nil || *update.Priority != 1 || update.GroupIDs == nil || !reflect.DeepEqual(*update.GroupIDs, []int64{2}) {
+		t.Fatal("incorrect reauthorization scheduling defaults")
 	}
 	if _, err := k2598ImportCredentials(map[string]any{}); err == nil {
 		t.Fatal("missing entitlement must not become an unrestricted mapping")

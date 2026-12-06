@@ -1383,10 +1383,12 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
-	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
-		Type:        req.Type,
-		Credentials: req.Credentials,
-	})
+	updateInput := &service.UpdateAccountInput{Type: req.Type, Credentials: req.Credentials}
+	if err := applyK2598ImportUpdate(existing, updateInput); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, updateInput)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

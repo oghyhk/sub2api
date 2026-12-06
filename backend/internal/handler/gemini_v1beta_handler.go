@@ -46,6 +46,11 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
+	if domain.K2598PolicyEnabled() {
+		c.JSON(http.StatusOK, antigravity.GeminiModelsListResponse{Models: []antigravity.GeminiModel{antigravity.FallbackGeminiModel(domain.K2598Hydrogen)}})
+		return
+	}
+
 	// 强制 antigravity 模式：返回 antigravity 支持的模型列表
 	if forcePlatform == service.PlatformAntigravity {
 		c.JSON(http.StatusOK, antigravity.FallbackGeminiModelsList())

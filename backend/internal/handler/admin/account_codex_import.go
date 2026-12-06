@@ -293,6 +293,11 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 				updateInput.GroupIDs = &groupIDs
 				updateInput.SkipMixedChannelCheck = skipMixedChannelCheck
 			}
+			if err := applyK2598ImportUpdate(existing, updateInput); err != nil {
+				result.Failed++
+				result.Errors = append(result.Errors, CodexSessionImportMessage{Index: entry.Index, Name: accountName, Message: err.Error()})
+				continue
+			}
 			updated, updateErr := h.adminService.UpdateAccount(ctx, existing.ID, updateInput)
 			if updateErr != nil {
 				result.Failed++
@@ -327,7 +332,7 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			continue
 		}
 
-		account, createErr := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
+		createInput := &service.CreateAccountInput{
 			Name:                  accountName,
 			Notes:                 req.Notes,
 			Platform:              service.PlatformOpenAI,
@@ -344,7 +349,13 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			AutoPauseOnExpired:    autoPauseOnExpired,
 			SkipDefaultGroupBind:  skipDefaultGroupBind,
 			SkipMixedChannelCheck: skipMixedChannelCheck,
-		})
+		}
+		if err := applyK2598ImportCreate(createInput); err != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, CodexSessionImportMessage{Index: entry.Index, Name: accountName, Message: err.Error()})
+			continue
+		}
+		account, createErr := h.adminService.CreateAccount(ctx, createInput)
 		if createErr != nil {
 			result.Failed++
 			result.Items = append(result.Items, CodexSessionImportItem{

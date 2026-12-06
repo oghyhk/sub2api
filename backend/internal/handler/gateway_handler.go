@@ -1003,6 +1003,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 // Returns models based on account configurations (model_mapping whitelist)
 // Falls back to default models if no whitelist is configured
 func (h *GatewayHandler) Models(c *gin.Context) {
+	if domain.K2598PolicyEnabled() {
+		writeOpenAIModelsList(c, append(domain.K2598GPTModels(), domain.K2598Hydrogen))
+		return
+	}
 	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 
 	var groupID *int64
@@ -1296,6 +1300,10 @@ func mergeModelIDs(primary, secondary []string) []string {
 // AntigravityModels 返回 Antigravity 支持的全部模型
 // GET /antigravity/models
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
+	if domain.K2598PolicyEnabled() {
+		writeOpenAIModelsList(c, []string{domain.K2598Hydrogen})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
 		"data":   antigravity.DefaultModels(),

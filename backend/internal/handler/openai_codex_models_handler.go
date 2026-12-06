@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 
 	"github.com/gin-gonic/gin"
 
@@ -56,7 +59,11 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		// 让 ops 错误日志携带实际选中的上游账号，便于定位失效账号（#4544）。
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
-		manifest, err := h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), c.GetHeader("If-None-Match"))
+		etag := c.GetHeader("If-None-Match")
+		if domain.K2598PolicyEnabled() {
+			etag = ""
+		}
+		manifest, err := h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), etag)
 		if err != nil {
 			if c.Request.Context().Err() != nil {
 				return
@@ -74,6 +81,25 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			return
 		}
 
+		if domain.K2598PolicyEnabled() {
+			var envelope map[string]json.RawMessage
+			var models []json.RawMessage
+			if json.Unmarshal(manifest.Body, &envelope) != nil || json.Unmarshal(envelope["models"], &models) != nil {
+				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Invalid model manifest")
+				return
+			}
+			allowed := make([]json.RawMessage, 0, len(models))
+			for _, entry := range models {
+				var m struct {
+					Slug string `json:"slug"`
+				}
+				if json.Unmarshal(entry, &m) == nil && domain.K2598GPTModel(m.Slug) {
+					allowed = append(allowed, entry)
+				}
+			}
+			c.JSON(http.StatusOK, gin.H{"models": allowed})
+			return
+		}
 		if manifest.ETag != "" {
 			c.Header("ETag", manifest.ETag)
 		}

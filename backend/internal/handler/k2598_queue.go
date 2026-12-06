@@ -9,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const k2598SlotWait = 90 * time.Second
+const k2598SlotWait = 10 * time.Minute
 
 func k2598QueuedGPT(c *gin.Context) bool {
 	return domain.K2598PolicyEnabled() && domain.K2598GPTModel(c.GetString(opsModelKey))

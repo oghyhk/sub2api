@@ -2156,7 +2156,7 @@ func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error,
 	status, errType, message := concurrencyErrorResponse(err, slotType)
 	var waitErr *ConcurrencyError
 	if k2598QueuedGPT(c) && errors.As(err, &waitErr) && waitErr.IsTimeout {
-		message = "Timed out waiting 90 seconds for a GPT request slot"
+		message = fmt.Sprintf("Timed out waiting %.0f seconds for a GPT request slot", k2598SlotWait.Seconds())
 	}
 	h.handleStreamingAwareError(c, status, errType, message, streamStarted)
 }

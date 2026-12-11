@@ -32,3 +32,61 @@ func TestK2598ImportDefaults(t *testing.T) {
 		t.Fatal("missing entitlement must not become an unrestricted mapping")
 	}
 }
+
+func TestK2598DataImportDefaultMapping(t *testing.T) {
+	t.Setenv("K2598_MODEL_POLICY", "1")
+	credentials := map[string]any{"refresh_token": "test"}
+	in := &service.CreateAccountInput{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: credentials, Concurrency: 0}
+	if err := applyK2598DataImportCreate(in); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"gpt-6.2-sol": "gpt-6.2-sol", "gpt-6.2-astra": "gpt-6.2-astra", "gpt-6.1-terra": "gpt-6.1-terra"}
+	if !reflect.DeepEqual(in.Credentials["model_mapping"], want) {
+		t.Fatalf("missing mapping was not defaulted, got %v", in.Credentials["model_mapping"])
+	}
+	if in.Concurrency != 2 || in.Priority != 1 || !reflect.DeepEqual(in.GroupIDs, []int64{2}) {
+		t.Fatal("incorrect import defaults")
+	}
+	if _, ok := credentials["model_mapping"]; ok {
+		t.Fatal("input credentials were mutated")
+	}
+}
+
+func TestK2598DataImportExplicitMappingFailClosed(t *testing.T) {
+	t.Setenv("K2598_MODEL_POLICY", "1")
+	for name, mapping := range map[string]any{
+		"explicit empty": map[string]any{},
+		"wrong type":     "oops",
+		"unsupported":    map[string]any{"gpt-4o": "gpt-4o"},
+	} {
+		in := &service.CreateAccountInput{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Credentials: map[string]any{"refresh_token": "test", "model_mapping": mapping}}
+		if err := applyK2598DataImportCreate(in); err == nil {
+			t.Fatalf("%s: mapping must stay fail-closed", name)
+		}
+	}
+	// A supplied subset is kept as-is, never expanded to the full set.
+	in := &service.CreateAccountInput{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"refresh_token": "test", "model_mapping": map[string]any{"gpt-6.2-sol": "gpt-6.2-sol"}}}
+	if err := applyK2598DataImportCreate(in); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in.Credentials["model_mapping"], map[string]any{"gpt-6.2-sol": "gpt-6.2-sol"}) {
+		t.Fatalf("supplied subset was altered, got %v", in.Credentials["model_mapping"])
+	}
+}
+
+func TestK2598DataImportOtherPlatformsUntouched(t *testing.T) {
+	t.Setenv("K2598_MODEL_POLICY", "1")
+	for _, in := range []*service.CreateAccountInput{
+		{Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "k"}},
+		{Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth, Credentials: map[string]any{"refresh_token": "t"}},
+	} {
+		if err := applyK2598DataImportCreate(in); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := in.Credentials["model_mapping"]; ok {
+			t.Fatalf("mapping must not be injected for %s/%s", in.Platform, in.Type)
+		}
+	}
+}

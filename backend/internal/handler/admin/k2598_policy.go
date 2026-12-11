@@ -68,3 +68,27 @@ func applyK2598ImportUpdate(account *service.Account, input *service.UpdateAccou
 	input.Concurrency, input.Priority, input.GroupIDs = &concurrency, &priority, &groups
 	return nil
 }
+
+// applyK2598DataImportCreate is the /accounts/data file-import entry point.
+// Export files from other tools often carry no model_mapping at all; for those
+// the three supported GPT identity entries are filled in before validation so
+// the file import path can create a usable account. A mapping that is present
+// (even empty or invalid) is never touched here and keeps failing closed
+// through k2598ImportCredentials when it has no eligible entry.
+func applyK2598DataImportCreate(input *service.CreateAccountInput) error {
+	if domain.K2598PolicyEnabled() && input.Platform == service.PlatformOpenAI && input.Type == service.AccountTypeOAuth {
+		if _, supplied := input.Credentials["model_mapping"]; !supplied {
+			credentials := maps.Clone(input.Credentials)
+			if credentials == nil {
+				credentials = make(map[string]any, 1)
+			}
+			mapping := make(map[string]any, len(domain.K2598GPTModels()))
+			for _, model := range domain.K2598GPTModels() {
+				mapping[model] = model
+			}
+			credentials["model_mapping"] = mapping
+			input.Credentials = credentials
+		}
+	}
+	return applyK2598ImportCreate(input)
+}

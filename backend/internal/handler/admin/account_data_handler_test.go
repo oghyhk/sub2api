@@ -317,3 +317,37 @@ func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	require.Len(t, adminSvc.createdAccounts, 1)
 	require.True(t, adminSvc.createdAccounts[0].SkipDefaultGroupBind)
 }
+
+func TestImportDataDefaultsMissingModelMapping(t *testing.T) {
+	t.Setenv("K2598_MODEL_POLICY", "1")
+	router, adminSvc := setupAccountDataRouter()
+	body, _ := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"type":    dataType,
+			"version": dataVersion,
+			"proxies": []map[string]any{},
+			"accounts": []map[string]any{
+				{
+					"name":        "bought-account",
+					"platform":    service.PlatformOpenAI,
+					"type":        service.AccountTypeOAuth,
+					"credentials": map[string]any{"access_token": "test-at", "refresh_token": "test-rt"},
+					"concurrency": 0,
+					"priority":    0,
+				},
+			},
+		},
+		"skip_default_group_bind": true,
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, adminSvc.createdAccounts, 1)
+	want := map[string]any{"gpt-6.2-sol": "gpt-6.2-sol", "gpt-6.2-astra": "gpt-6.2-astra", "gpt-6.1-terra": "gpt-6.1-terra"}
+	require.Equal(t, want, adminSvc.createdAccounts[0].Credentials["model_mapping"])
+	require.Equal(t, 2, adminSvc.createdAccounts[0].Concurrency)
+	require.Equal(t, 1, adminSvc.createdAccounts[0].Priority)
+	require.Equal(t, []int64{2}, adminSvc.createdAccounts[0].GroupIDs)
+}
